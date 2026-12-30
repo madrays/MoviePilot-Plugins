@@ -74,6 +74,104 @@ class ugreendiscuz(_PluginBase):
         if self._enabled and self._cron:
             logger.info(f"注册定时服务: {self._cron}")
 
+    def _perform_checkin(self) -> Dict[str, Any]:
+        """调用绿联论坛 ugreen_checkin 签到接口并返回真实签到结果"""
+        checkin_page_url = "https://club.ugnas.com/plugin.php?id=ugreen_checkin"
+        checkin_post_url = "https://club.ugnas.com/plugin.php?id=ugreen_checkin&action=sign"
+        base_headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": checkin_page_url,
+            "Cookie": self._cookie or "",
+        }
+        try:
+            page_resp = requests.get(checkin_page_url, headers=base_headers, timeout=15)
+            html = page_resp.text or ""
+        except Exception as e:
+            logger.error(f"访问绿联论坛签到页失败: {e}")
+            return {
+                "ok": False,
+                "already_signed": False,
+                "status": "签到失败",
+                "message": f"访问签到页失败: {e}",
+            }
+
+        if "今日已签到" in html:
+            return {
+                "ok": True,
+                "already_signed": True,
+                "status": "今日已签到",
+                "message": "今日已签到",
+            }
+
+        m_hash = (
+            re.search(r'name=["\']formhash["\'][^>]*value=["\']([0-9a-fA-F]+)["\']', html)
+            or re.search(r'value=["\']([0-9a-fA-F]+)["\'][^>]*name=["\']formhash["\']', html)
+            or re.search(r'formhash=([0-9a-fA-F]+)', html)
+        )
+        if not m_hash:
+            return {
+                "ok": False,
+                "already_signed": False,
+                "status": "签到失败",
+                "message": "未从签到页面获取到 formhash，Cookie 可能已失效",
+            }
+
+        formhash = m_hash.group(1)
+        post_headers = {
+            **base_headers,
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Origin": "https://club.ugnas.com",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        try:
+            post_resp = requests.post(
+                checkin_post_url,
+                headers=post_headers,
+                data={"checkinsubmit": "yes", "formhash": formhash},
+                timeout=15,
+            )
+            payload = post_resp.json()
+        except Exception as e:
+            logger.error(f"调用绿联论坛签到接口失败: {e}")
+            return {
+                "ok": False,
+                "already_signed": False,
+                "status": "签到失败",
+                "message": f"签到接口请求或解析失败: {e}",
+            }
+
+        if not isinstance(payload, dict):
+            return {
+                "ok": False,
+                "already_signed": False,
+                "status": "签到失败",
+                "message": "签到接口返回格式异常",
+            }
+
+        msg = str(payload.get("message") or payload.get("msg") or "").strip()
+        if payload.get("success"):
+            return {
+                "ok": True,
+                "already_signed": False,
+                "status": "签到成功",
+                "message": msg or "签到成功",
+            }
+        if "已签到" in msg:
+            return {
+                "ok": True,
+                "already_signed": True,
+                "status": "今日已签到",
+                "message": msg,
+            }
+        return {
+            "ok": False,
+            "already_signed": False,
+            "status": "签到失败",
+            "message": msg or f"签到接口返回失败 (HTTP {post_resp.status_code})",
+        }
+
     def sign(self):
         logger.info("开始绿联论坛签到")
         if not self._cookie:
@@ -89,10 +187,22 @@ class ugreendiscuz(_PluginBase):
                         text=f"⏰ {d['date']}\n❌ {d['message']}"
                     )
                 return d
-        info = self._fetch_user_profile()
-        if not info:
-            d = {"date": datetime.now().strftime('%Y-%m-%d %H:%M:%S'), "status": "签到失败", "message": "无法获取用户资料"}
+
+        if '6LQh_2132_auth=' not in (self._cookie or ''):
+            try:
+                self._oauth_api_login()
+            except Exception:
+                pass
+
+        checkin_res = self._perform_checkin()
+        if not checkin_res.get("ok"):
+            d = {
+                "date": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                "status": "签到失败",
+                "message": checkin_res.get("message") or "签到失败",
+            }
             self._save_history(d)
+            logger.warning(f"绿联论坛签到失败: {d['message']}")
             if self._notify:
                 self.post_message(
                     mtype=NotificationType.SiteMessage,
@@ -100,6 +210,8 @@ class ugreendiscuz(_PluginBase):
                     text=f"⏰ {d['date']}\n❌ {d['message']}"
                 )
             return d
+
+        info = self._fetch_user_profile() or {}
         last_raw = self.get_data('last_points')
         first_run = last_raw is None
         last_points = 0
@@ -108,65 +220,53 @@ class ugreendiscuz(_PluginBase):
                 last_points = int(last_raw)
         except Exception:
             pass
-        current_points = int(info.get('points') or 0)
-        delta = current_points - last_points if not first_run else 0
+        current_points = int(info.get('points') or 0) if info else last_points
+        delta = current_points - last_points if (info and not first_run) else 0
         delta_str = f"+{delta}" if delta > 0 else f"{delta}"
-        status = "首次运行（建立基线）" if first_run else ("签到成功" if delta > 0 else "已签到")
+        status = checkin_res["status"]
+        checkin_msg = checkin_res["message"]
         d = {
             "date": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             "status": status,
-            "message": ("已记录当前积分作为基线" if first_run else f"积分变化: {delta_str}"),
+            "message": checkin_msg,
             "points": current_points,
-            "delta": delta
+            "delta": delta,
         }
-        self.save_data('last_points', current_points)
-        self.save_data('last_user_info', info)
+        if info:
+            self.save_data('last_points', current_points)
+            self.save_data('last_user_info', info)
         self._save_history(d)
-        logger.info(f"签到完成: {status}, 当前积分: {current_points}, 变化: {delta_str}")
+        logger.info(f"签到完成: {status} ({checkin_msg}), 当前积分: {current_points}, 变化: {delta_str}")
         if self._notify:
-            name = info.get('username','-')
+            name = info.get('username', '-')
             uid = info.get('uid', '')
             delta_emoji = '📈' if delta > 0 else ('➖' if delta == 0 else '📉')
-            pts_line = f"💰 积分：{current_points}" + (f" ({delta_emoji} {delta_str})" if not first_run else " (首次基线)")
+            pts_line = (
+                f"💰 积分：{current_points}"
+                + (f" ({delta_emoji} {delta_str})" if not first_run else " (首次基线)")
+                if info
+                else ""
+            )
             time_str = d.get('date', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-            
-            # 构建美化的通知
-            if first_run:
-                title = "🎉 绿联论坛首次签到"
-                text_parts = [
-                    f"👤 用户：{name}",
-                    f"🆔 UID：{uid}" if uid else "",
-                    pts_line,
-                    f"⏰ 时间：{time_str}",
-                    "━━━━━━━━━━",
-                    "📌 已建立积分基线",
-                    "💡 后续签到将显示积分变化"
-                ]
-            elif delta > 0:
-                title = "✅ 绿联论坛签到成功"
-                text_parts = [
-                    f"👤 用户：{name}",
-                    f"🆔 UID：{uid}" if uid else "",
-                    pts_line,
-                    f"⏰ 时间：{time_str}",
-                    "━━━━━━━━━━",
-                    f"🎊 本次获得 {delta} 积分！"
-                ]
+
+            if checkin_res.get("already_signed"):
+                title = "✅ 绿联论坛今日已签到"
+                summary_line = f"📅 {checkin_msg}"
             else:
-                title = "✅ 绿联论坛签到"
-                text_parts = [
-                    f"👤 用户：{name}",
-                    f"🆔 UID：{uid}" if uid else "",
-                    pts_line,
-                    f"⏰ 时间：{time_str}",
-                    "━━━━━━━━━━",
-                    "📅 今日已完成签到"
-                ]
-            
+                title = "✅ 绿联论坛签到成功"
+                summary_line = f"🎊 {checkin_msg}"
+
+            text_parts = [
+                f"👤 用户：{name}" if info else "",
+                f"🆔 UID：{uid}" if uid else "",
+                pts_line,
+                f"⏰ 时间：{time_str}",
+                "━━━━━━━━━━",
+                summary_line,
+            ]
             text = "\n".join([p for p in text_parts if p])
             self.post_message(mtype=NotificationType.SiteMessage, title=title, text=text)
         return d
-
     def _auto_login(self) -> bool:
         try:
             if not (self._username and self._password):
